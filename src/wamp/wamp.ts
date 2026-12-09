@@ -1,5 +1,5 @@
 import { Observable, of, merge, throwError, defer, Subscription, lastValueFrom, firstValueFrom, from, timer,
-    switchMap, map, take, takeWhile, finalize, shareReplay, takeUntil, filter, mergeMap, share, catchError, timeout, defaultIfEmpty, ignoreElements, startWith } from 'rxjs';
+    switchMap, exhaustMap, map, take, takeWhile, finalize, shareReplay, takeUntil, filter, mergeMap, share, catchError, timeout, defaultIfEmpty, ignoreElements, startWith } from 'rxjs';
 import { divide, hookObs, ILogger, logSubUnsub } from 'rxjs-utilities';
 
 // Minimal WebSocket abstraction interface needed for this WAMP implementation
@@ -47,20 +47,24 @@ export interface WampChannel {
 }
 
 export const makeObservableWebSocket = (makeWebSocket: MakeWebSocket): MakeObservableWebSocket => (url, protocol) => {
+    const isClosingOrClosed = (ws: IWebSocket) => ws.readyState === 2 || ws.readyState === 3;
+
     const webSocket$ = new Observable<IWebSocket>(newChannelObserver => {
         const ws = makeWebSocket(url, protocol);
         ws.onopen = () => newChannelObserver.next(ws);
         ws.onclose = () => newChannelObserver.error(new Error('Websocket disconnected'));
-        ws.onerror = e => newChannelObserver.error(e?.error ?? new Error('Websocket error'));
+        ws.onerror = e => newChannelObserver.error(e?.error ?? Object.assign(new Error('Websocket error'), { cause: e }));
 
+        // Chrome 149+ proactively closes active WebSockets on BFCache entry, so persisted === true
+        // intentionally forces a reconnect rather than trusting a potentially stale socket.
         const onPageShow = (ev: { persisted?: boolean }) => {
-            if (ev?.persisted || (ws.readyState !== undefined && ws.readyState !== 1)) {
+            if (ev?.persisted || isClosingOrClosed(ws)) {
                 newChannelObserver.error(new Error('Websocket disconnected (pageshow)'));
             }
         };
         const onVisibilityChange = () => {
             if (typeof document !== 'undefined' && document.visibilityState === 'visible'
-                && ws.readyState !== undefined && ws.readyState !== 1) {
+                && isClosingOrClosed(ws)) {
                 newChannelObserver.error(new Error('Websocket disconnected (visibilitychange)'));
             }
         };
@@ -457,6 +461,14 @@ const DEFAULT_HEARTBEAT: Required<HeartbeatOptions> = {
     uri: 'wamp.ping'
 };
 
+const EXPECTED_HEARTBEAT_ERRORS = new Set([
+    'wamp.error.no_such_procedure',
+    'wamp.error.not_authorized'
+]);
+
+const isExpectedHeartbeatError = (err: unknown): boolean =>
+    Array.isArray(err) && typeof err[1] === 'string' && EXPECTED_HEARTBEAT_ERRORS.has(err[1]);
+
 export const connectWampChannel = (
     url: string, realm: string, auth?: LoginAuth,
     makeObservableWebSocket: MakeObservableWebSocket = defaultMakeObservableWebSocket,
@@ -470,11 +482,13 @@ export const connectWampChannel = (
                     return of(channel);
                 }
                 const { intervalMs, timeoutMs, uri } = { ...DEFAULT_HEARTBEAT, ...heartbeat };
-                const heartbeat$ = ws.receive$.pipe(
+                const idle$ = ws.receive$.pipe(
                     startWith(null),
-                    switchMap(() => timer(intervalMs)),
-                    switchMap(() => channel.call(uri).pipe(
-                        catchError(err => Array.isArray(err) ? of(null) : throwError(() => err)),
+                    switchMap(() => timer(intervalMs))
+                );
+                const heartbeat$ = idle$.pipe(
+                    exhaustMap(() => channel.call(uri).pipe(
+                        catchError(err => isExpectedHeartbeatError(err) ? of(null) : throwError(() => err)),
                         defaultIfEmpty(null),
                         timeout({
                             first: timeoutMs,

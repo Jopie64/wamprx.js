@@ -598,8 +598,11 @@ describe('wamp', () => {
 
                 let err2: any = null;
                 const sub2 = obsWs$.subscribe({ error: e => err2 = e });
-                createdWs.onerror!({});
-                expect(err2).toEqual(new Error('Websocket error'));
+                const rawErrEvent = { type: 'error' };
+                createdWs.onerror!(rawErrEvent);
+                expect(err2).toBeInstanceOf(Error);
+                expect(err2.message).toBe('Websocket error');
+                expect(err2.cause).toBe(rawErrEvent);
                 sub2.unsubscribe();
             } finally {
                 if (origWindow === undefined) {
@@ -607,6 +610,171 @@ describe('wamp', () => {
                 } else {
                     (globalThis as any).window = origWindow;
                 }
+            }
+        });
+
+        it('does not disconnect on visibilitychange while CONNECTING, but does when CLOSING or CLOSED', () => {
+            const docListeners: Record<string, Function[]> = {};
+            const origDoc = (globalThis as any).document;
+            (globalThis as any).document = {
+                visibilityState: 'visible',
+                addEventListener: (ev: string, fn: Function) => { (docListeners[ev] ??= []).push(fn); },
+                removeEventListener: (ev: string, fn: Function) => {
+                    docListeners[ev] = (docListeners[ev] || []).filter(f => f !== fn);
+                }
+            };
+            try {
+                let createdWs!: IWebSocket & { readyState: number };
+                const obsWs$ = makeObservableWebSocket(() => {
+                    createdWs = {
+                        onopen: null,
+                        onclose: null,
+                        onerror: null,
+                        onmessage: null,
+                        readyState: 0, // CONNECTING
+                        close: vi.fn(),
+                        send: vi.fn()
+                    };
+                    return createdWs;
+                })('ws://test', 'wamp.2.json');
+
+                let err1: any = null;
+                const sub1 = obsWs$.subscribe({ error: e => err1 = e });
+                docListeners['visibilitychange']?.[0]?.();
+                expect(err1).toBeNull(); // Still CONNECTING, must not error
+
+                createdWs.readyState = 3; // CLOSED
+                docListeners['visibilitychange']?.[0]?.();
+                expect(err1).toEqual(new Error('Websocket disconnected (visibilitychange)'));
+                sub1.unsubscribe();
+                expect(docListeners['visibilitychange']).toEqual([]);
+            } finally {
+                if (origDoc === undefined) {
+                    delete (globalThis as any).document;
+                } else {
+                    (globalThis as any).document = origDoc;
+                }
+            }
+        });
+
+        it('shares one WebSocket across subscribers, cleans up on last unsubscribe, and recreates on resubscribe', () => {
+            const createdSockets: Array<IWebSocket & { close: ReturnType<typeof vi.fn> }> = [];
+            const obsWs$ = makeObservableWebSocket(() => {
+                const ws = {
+                    onopen: null,
+                    onclose: null,
+                    onerror: null,
+                    onmessage: null,
+                    readyState: 1,
+                    close: vi.fn(),
+                    send: vi.fn()
+                };
+                createdSockets.push(ws);
+                return ws;
+            })('ws://test', 'wamp.2.json');
+
+            const received1: string[] = [];
+            const received2: string[] = [];
+            const sub1 = new Subscription();
+            const sub2 = new Subscription();
+            sub1.add(obsWs$.subscribe(ws => sub1.add(ws.receive$.subscribe(m => received1.push(m)))));
+            sub2.add(obsWs$.subscribe(ws => sub2.add(ws.receive$.subscribe(m => received2.push(m)))));
+            expect(createdSockets.length).toBe(1);
+
+            createdSockets[0].onopen!();
+            createdSockets[0].onmessage!({ data: 'hello' });
+            expect(received1).toEqual(['hello']);
+            expect(received2).toEqual(['hello']);
+
+            sub1.unsubscribe();
+            expect(createdSockets[0].close).not.toHaveBeenCalled();
+
+            sub2.unsubscribe();
+            expect(createdSockets[0].close).toHaveBeenCalledTimes(1);
+
+            const sub3 = obsWs$.subscribe();
+            expect(createdSockets.length).toBe(2);
+            sub3.unsubscribe();
+        });
+
+        it('does not cancel pending heartbeat when an unrelated message arrives and still times out', async () => {
+            vi.useFakeTimers();
+            try {
+                const receive$ = new Subject<string>();
+                const sent: string[] = [];
+                const mockWebSocket: WampWebSocket = {
+                    send: data => sent.push(data),
+                    receive$
+                };
+                const connectWebSocket = connectMockWebSocket(concat(of(mockWebSocket), never()));
+
+                let error: any = null;
+                const sub = connectWampChannel('fakeurl', 'fakeRealm', undefined, connectWebSocket, makeNullLogger, {
+                    intervalMs: 1000,
+                    timeoutMs: 500
+                }).subscribe({
+                    error: e => error = e
+                });
+
+                receive$.next('[2, 123, {}]');
+                await vi.advanceTimersByTimeAsync(0);
+
+                // Trigger heartbeat CALL
+                await vi.advanceTimersByTimeAsync(1000);
+                expect(sent.length).toBe(2);
+
+                // Unrelated EVENT arrives while ping is pending -> must NOT cancel ping or bypass timeout
+                await vi.advanceTimersByTimeAsync(200);
+                receive$.next('[36,1,2,{}]');
+                expect(sent.length).toBe(2); // No CANCEL sent on unrelated message
+                await vi.advanceTimersByTimeAsync(300);
+                expect(error).toEqual(new Error('WAMP heartbeat timeout'));
+
+                sub.unsubscribe();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it('propagates unexpected WAMP errors on heartbeat while allowing not_authorized', async () => {
+            vi.useFakeTimers();
+            try {
+                const receive$ = new Subject<string>();
+                const sent: string[] = [];
+                const mockWebSocket: WampWebSocket = {
+                    send: data => sent.push(data),
+                    receive$
+                };
+                const connectWebSocket = connectMockWebSocket(concat(of(mockWebSocket), never()));
+
+                let error: any = null;
+                const sub = connectWampChannel('fakeurl', 'fakeRealm', undefined, connectWebSocket, makeNullLogger, {
+                    intervalMs: 1000,
+                    timeoutMs: 500
+                }).subscribe({
+                    error: e => error = e
+                });
+
+                receive$.next('[2, 123, {}]');
+                await vi.advanceTimersByTimeAsync(0);
+
+                // First ping -> not_authorized (allowed)
+                await vi.advanceTimersByTimeAsync(1000);
+                const ping1 = JSON.parse(sent[1]);
+                receive$.next(`[8,48,${ping1[1]},{},"wamp.error.not_authorized"]`);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(error).toBeNull();
+
+                // Second ping -> unexpected runtime_error (propagates)
+                await vi.advanceTimersByTimeAsync(1000);
+                const ping2 = JSON.parse(sent[2]);
+                receive$.next(`[8,48,${ping2[1]},{},"wamp.error.runtime_error"]`);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(error).toEqual([{}, 'wamp.error.runtime_error']);
+
+                sub.unsubscribe();
+            } finally {
+                vi.useRealTimers();
             }
         });
     });
