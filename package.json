@@ -1,6 +1,6 @@
 {
   "name": "wamprx",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Simple WAMP client library heavily relying on rxjs and TypeScript",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
