@@ -1,5 +1,5 @@
-import { Observable, of, merge, throwError, defer, Subscription, lastValueFrom, firstValueFrom,
-    switchMap, map, take, takeWhile, finalize, shareReplay, takeUntil, filter, mergeMap } from 'rxjs';
+import { Observable, of, merge, throwError, defer, Subscription, lastValueFrom, firstValueFrom, from, timer,
+    switchMap, map, take, takeWhile, finalize, shareReplay, takeUntil, filter, mergeMap, share, catchError, timeout, defaultIfEmpty, ignoreElements, startWith } from 'rxjs';
 import { divide, hookObs, ILogger, logSubUnsub } from 'rxjs-utilities';
 
 // Minimal WebSocket abstraction interface needed for this WAMP implementation
@@ -17,6 +17,7 @@ export interface IWebSocket {
     onerror: ((e: any) => any) | null;
     onmessage: ((ev: any) => any) | null; // ev must at least fit interface IMessageEvent
     onopen: ((...args: any[]) => any) | null;
+    readonly readyState?: number;
     close(): void;
     send(data: string): void;
 }
@@ -50,8 +51,35 @@ export const makeObservableWebSocket = (makeWebSocket: MakeWebSocket): MakeObser
         const ws = makeWebSocket(url, protocol);
         ws.onopen = () => newChannelObserver.next(ws);
         ws.onclose = () => newChannelObserver.error(new Error('Websocket disconnected'));
-        ws.onerror = e => newChannelObserver.error(e.error);
+        ws.onerror = e => newChannelObserver.error(e?.error ?? new Error('Websocket error'));
+
+        const onPageShow = (ev: { persisted?: boolean }) => {
+            if (ev?.persisted || (ws.readyState !== undefined && ws.readyState !== 1)) {
+                newChannelObserver.error(new Error('Websocket disconnected (pageshow)'));
+            }
+        };
+        const onVisibilityChange = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible'
+                && ws.readyState !== undefined && ws.readyState !== 1) {
+                newChannelObserver.error(new Error('Websocket disconnected (visibilitychange)'));
+            }
+        };
+        const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+        const hasDocEvents = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
+        if (hasWindowEvents) {
+            window.addEventListener('pageshow', onPageShow);
+        }
+        if (hasDocEvents) {
+            document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+
         return () => {
+            if (hasWindowEvents) {
+                window.removeEventListener('pageshow', onPageShow);
+            }
+            if (hasDocEvents) {
+                document.removeEventListener('visibilitychange', onVisibilityChange);
+            }
             try {
                 ws.close();
             } catch(_) {
@@ -70,7 +98,8 @@ export const makeObservableWebSocket = (makeWebSocket: MakeWebSocket): MakeObser
                     ws.onmessage = null;
                 }
             };
-        })));
+        })),
+        share());
 
     return webSocket$.pipe(
         map(ws => ({ send: data => ws.send(data), receive$ })));
@@ -416,10 +445,44 @@ export const makeConsoleLogger: MakeLogger = hdr => ({
     error: (...msg) => console.error(hdr, ...msg)
 });
 
+export interface HeartbeatOptions {
+    intervalMs?: number;
+    timeoutMs?: number;
+    uri?: string;
+}
+
+const DEFAULT_HEARTBEAT: Required<HeartbeatOptions> = {
+    intervalMs: 30000,
+    timeoutMs: 10000,
+    uri: 'wamp.ping'
+};
+
 export const connectWampChannel = (
     url: string, realm: string, auth?: LoginAuth,
     makeObservableWebSocket: MakeObservableWebSocket = defaultMakeObservableWebSocket,
-    makeLogger: MakeLogger = makeNullLogger
+    makeLogger: MakeLogger = makeNullLogger,
+    heartbeat: HeartbeatOptions | false = {}
 ): Observable<WampChannel> =>
     makeObservableWebSocket(url, 'wamp.2.json').pipe(
-        switchMap(ws => createWampChannelFromWs(ws, realm, auth, makeLogger)));
+        switchMap(ws => from(createWampChannelFromWs(ws, realm, auth, makeLogger)).pipe(
+            switchMap(channel => {
+                if (heartbeat === false) {
+                    return of(channel);
+                }
+                const { intervalMs, timeoutMs, uri } = { ...DEFAULT_HEARTBEAT, ...heartbeat };
+                const heartbeat$ = ws.receive$.pipe(
+                    startWith(null),
+                    switchMap(() => timer(intervalMs)),
+                    switchMap(() => channel.call(uri).pipe(
+                        catchError(err => Array.isArray(err) ? of(null) : throwError(() => err)),
+                        defaultIfEmpty(null),
+                        timeout({
+                            first: timeoutMs,
+                            with: () => throwError(() => new Error('WAMP heartbeat timeout'))
+                        })
+                    )),
+                    ignoreElements()
+                );
+                return merge(of(channel), heartbeat$);
+            })
+        )));
