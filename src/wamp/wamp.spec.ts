@@ -643,10 +643,17 @@ describe('wamp', () => {
                 docListeners['visibilitychange']?.[0]?.();
                 expect(err1).toBeNull(); // Still CONNECTING, must not error
 
-                createdWs.readyState = 3; // CLOSED
+                createdWs.readyState = 2; // CLOSING
                 docListeners['visibilitychange']?.[0]?.();
                 expect(err1).toEqual(new Error('Websocket disconnected (visibilitychange)'));
                 sub1.unsubscribe();
+
+                let err2: any = null;
+                const sub2 = obsWs$.subscribe({ error: e => err2 = e });
+                createdWs.readyState = 3; // CLOSED
+                docListeners['visibilitychange']?.[0]?.();
+                expect(err2).toEqual(new Error('Websocket disconnected (visibilitychange)'));
+                sub2.unsubscribe();
                 expect(docListeners['visibilitychange']).toEqual([]);
             } finally {
                 if (origDoc === undefined) {
