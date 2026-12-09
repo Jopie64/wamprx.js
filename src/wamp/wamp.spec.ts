@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Observable, Subject, of, concat, never, Subscription } from 'rxjs';
 import { WampWebSocket, connectWampChannel, WampChannel, createWampChannelFromWs,
-    makeNullLogger, LoginAuth, ArgsAndDict, makeConsoleLogger } from './wamp';
+    makeNullLogger, LoginAuth, ArgsAndDict, makeConsoleLogger, makeObservableWebSocket, IWebSocket } from './wamp';
 import { toArray } from 'rxjs';
 
 describe('wamp', () => {
@@ -474,6 +474,140 @@ describe('wamp', () => {
             receive$.next('[8,16,101,{},"wamp.big.failure"]');
             await Promise.resolve();
             expect(error).toEqual([{}, 'wamp.big.failure']);
+        });
+    });
+
+    describe('heartbeat & browser lifecycle', () => {
+        it('sends heartbeat after idle interval and stays alive on WAMP error reply', async () => {
+            vi.useFakeTimers();
+            try {
+                const receive$ = new Subject<string>();
+                const sent: string[] = [];
+                const mockWebSocket: WampWebSocket = {
+                    send: data => sent.push(data),
+                    receive$
+                };
+                const connectWebSocket = connectMockWebSocket(concat(of(mockWebSocket), never()));
+
+                let channel: WampChannel | null = null;
+                let error: any = null;
+                const sub = connectWampChannel('fakeurl', 'fakeRealm', undefined, connectWebSocket, makeNullLogger, {
+                    intervalMs: 1000,
+                    timeoutMs: 500,
+                    uri: 'wamp.ping'
+                }).subscribe({
+                    next: c => channel = c,
+                    error: e => error = e
+                });
+
+                receive$.next('[2, 123, {}]');
+                await vi.advanceTimersByTimeAsync(0);
+                expect(channel).toBeTruthy();
+                expect(sent.length).toBe(1); // HELLO
+
+                // Activity at 800ms resets the 1000ms idle timer
+                await vi.advanceTimersByTimeAsync(800);
+                receive$.next('[36,1,2,{}]');
+                await vi.advanceTimersByTimeAsync(500);
+                expect(sent.length).toBe(1); // Not yet 1000ms since last message
+
+                // 500ms more -> 1000ms idle -> sends heartbeat CALL
+                await vi.advanceTimersByTimeAsync(500);
+                expect(sent.length).toBe(2);
+                const pingCall = JSON.parse(sent[1]);
+                expect(pingCall[0]).toBe(48);
+                expect(pingCall[3]).toBe('wamp.ping');
+
+                // Router replies with no_such_procedure -> channel stays alive
+                receive$.next(`[8,48,${pingCall[1]},{},"wamp.error.no_such_procedure"]`);
+                await vi.advanceTimersByTimeAsync(400);
+                expect(error).toBeNull();
+
+                sub.unsubscribe();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it('errors when heartbeat times out without a reply', async () => {
+            vi.useFakeTimers();
+            try {
+                const receive$ = new Subject<string>();
+                const sent: string[] = [];
+                const mockWebSocket: WampWebSocket = {
+                    send: data => sent.push(data),
+                    receive$
+                };
+                const connectWebSocket = connectMockWebSocket(concat(of(mockWebSocket), never()));
+
+                let error: any = null;
+                const sub = connectWampChannel('fakeurl', 'fakeRealm', undefined, connectWebSocket, makeNullLogger, {
+                    intervalMs: 1000,
+                    timeoutMs: 500
+                }).subscribe({
+                    error: e => error = e
+                });
+
+                receive$.next('[2, 123, {}]');
+                await vi.advanceTimersByTimeAsync(0);
+
+                await vi.advanceTimersByTimeAsync(1000);
+                expect(sent.length).toBe(2); // HELLO + heartbeat CALL
+                expect(error).toBeNull();
+
+                await vi.advanceTimersByTimeAsync(500);
+                expect(error).toEqual(new Error('WAMP heartbeat timeout'));
+
+                sub.unsubscribe();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it('makeObservableWebSocket handles browser onerror without .error and pageshow persisted', () => {
+            const listeners: Record<string, Function[]> = {};
+            const origWindow = (globalThis as any).window;
+            (globalThis as any).window = {
+                addEventListener: (ev: string, fn: Function) => { (listeners[ev] ??= []).push(fn); },
+                removeEventListener: (ev: string, fn: Function) => {
+                    listeners[ev] = (listeners[ev] || []).filter(f => f !== fn);
+                }
+            };
+            try {
+                let createdWs!: IWebSocket;
+                const obsWs$ = makeObservableWebSocket(() => {
+                    createdWs = {
+                        onopen: null,
+                        onclose: null,
+                        onerror: null,
+                        onmessage: null,
+                        readyState: 1,
+                        close: vi.fn(),
+                        send: vi.fn()
+                    };
+                    return createdWs;
+                })('ws://test', 'wamp.2.json');
+
+                let err1: any = null;
+                const sub1 = obsWs$.subscribe({ error: e => err1 = e });
+                createdWs.onopen!();
+                listeners['pageshow']?.[0]?.({ persisted: true });
+                expect(err1).toEqual(new Error('Websocket disconnected (pageshow)'));
+                sub1.unsubscribe();
+                expect(listeners['pageshow']).toEqual([]);
+
+                let err2: any = null;
+                const sub2 = obsWs$.subscribe({ error: e => err2 = e });
+                createdWs.onerror!({});
+                expect(err2).toEqual(new Error('Websocket error'));
+                sub2.unsubscribe();
+            } finally {
+                if (origWindow === undefined) {
+                    delete (globalThis as any).window;
+                } else {
+                    (globalThis as any).window = origWindow;
+                }
+            }
         });
     });
 });
